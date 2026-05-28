@@ -1,0 +1,1342 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>周期任务</title>
+    <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        :root {
+            --bg-image: none; /* url('./your-background.png') */
+        }
+
+        body {
+            background-image: var(--bg-image);
+            background-size: cover;
+            background-position: center;
+            background-attachment: fixed;
+        }
+
+        body.bg-fallback {
+            background-image: none;
+            background-color: #f3f4f6;
+        }
+
+        /* 隐藏数字输入框的上下箭头 */
+        input[type="number"]::-webkit-inner-spin-button,
+        input[type="number"]::-webkit-outer-spin-button {
+            -webkit-appearance: none;
+            margin: 0;
+        }
+
+        /* 过渡动画 */
+        .task-card {
+            transition: transform 0.2s ease, filter 0.2s ease;
+            text-shadow: 0 0 6px rgba(255, 255, 255, 0.8);
+        }
+        .task-card:hover {
+            transform: translateY(-2px);
+            filter: drop-shadow(0 4px 6px rgba(0, 0, 0, 0.07));
+        }
+
+        /* 分组内容折叠过渡 */
+        .group-content {
+            transition: max-height 0.3s ease, opacity 0.3s ease;
+        }
+        .group-content.collapsed {
+            max-height: 0 !important;
+            opacity: 0;
+            overflow: hidden;
+        }
+
+        /* Toast 动画 */
+        .toast-enter {
+            animation: toastIn 0.3s ease;
+        }
+        @keyframes toastIn {
+            from { transform: translate(-50%, 20px); opacity: 0; }
+            to { transform: translate(-50%, 0); opacity: 1; }
+        }
+
+        /* 进度条渐变 */
+        .progress-fill {
+            background: linear-gradient(90deg, #3b82f6, #22c55e);
+            transition: width 0.5s ease;
+        }
+        .progress-fill.complete {
+            background: linear-gradient(90deg, #f59e0b, #22c55e, #3b82f6);
+        }
+
+        /* 下拉框美化 */
+        .styled-select {
+            appearance: none;
+            -webkit-appearance: none;
+            -moz-appearance: none;
+            background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath fill='%236b7280' d='M4 6l4 4 4-4' stroke='%236b7280' stroke-width='0.5'/%3E%3C/svg%3E");
+            background-repeat: no-repeat;
+            background-position: right 0.75rem center;
+            background-size: 16px;
+            padding-right: 2.5rem;
+            cursor: pointer;
+            transition: border-color 0.15s ease, box-shadow 0.15s ease;
+        }
+        .styled-select:hover {
+            border-color: #93c5fd;
+            box-shadow: 0 1px 3px rgba(59, 130, 246, 0.1);
+        }
+        .styled-select:focus {
+            outline: none;
+            border-color: #3b82f6;
+            box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.15);
+        }
+
+        /* 弹窗动画 */
+        .modal-content {
+            animation: modalIn 0.2s ease;
+        }
+        @keyframes modalIn {
+            from { transform: scale(0.95); opacity: 0; }
+            to { transform: scale(1); opacity: 1; }
+        }
+    </style>
+</head>
+
+<body class="bg-gray-100 min-h-screen">
+    <script>
+        // 检测背景图是否加载成功
+        const bgUrl = getComputedStyle(document.documentElement).getPropertyValue('--bg-image').match(/url\(['"]?(.+?)['"]?\)/)?.[1]
+        if (bgUrl) {
+            const bgImg = new Image()
+            bgImg.onload = () => document.body.classList.remove('bg-gray-100')
+            bgImg.onerror = () => document.body.classList.add('bg-fallback')
+            bgImg.src = bgUrl
+        }
+    </script>
+    <div id="app"></div>
+    <script>
+        const { createApp, ref, computed, watch, onMounted } = Vue
+
+        // 生成唯一ID
+        function generateId() {
+            return Date.now().toString(36) + Math.random().toString(36).substr(2)
+        }
+
+        // localStorage 操作
+        const STORAGE_KEY = 'recurring-tasks-data'
+
+        function loadData() {
+            const raw = localStorage.getItem(STORAGE_KEY)
+            if (raw) {
+                return JSON.parse(raw)
+            }
+            return { tasks: [], lastChecked: getToday(), groups: [] }
+        }
+
+        function saveData(data) {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
+        }
+
+        function getToday() {
+            const now = new Date()
+            const year = now.getFullYear()
+            const month = String(now.getMonth() + 1).padStart(2, '0')
+            const day = String(now.getDate()).padStart(2, '0')
+            return `${year}-${month}-${day}`
+        }
+
+        // 获取今天的周几 (1-7, 周一为1)
+        function getWeekday(dateStr) {
+            const d = new Date(dateStr)
+            return d.getDay() === 0 ? 7 : d.getDay()
+        }
+
+        // 获取今天是几号
+        function getMonthDay(dateStr) {
+            return new Date(dateStr).getDate()
+        }
+
+        // 获取当前周期段索引 (weekly-multi 专用)
+        function getCurrentPeriodIndex(task, today) {
+            const weekday = getWeekday(today)
+            return task.periods.findIndex(p => {
+                return weekday >= p.start && weekday <= p.end
+            })
+        }
+
+        // 计算一次性任务剩余天数
+        function getRemainingDays(deadline) {
+            const today = new Date(getToday())
+            const deadlineDate = new Date(deadline)
+            const diffTime = deadlineDate.getTime() - today.getTime()
+            const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24))
+            return diffDays
+        }
+
+        // 判断任务是否今天截止
+        function isDeadlineToday(task) {
+            const today = getToday()
+            if (task.repeatType === 'weekly-multi') {
+                const periodIndex = getCurrentPeriodIndex(task, today)
+                if (periodIndex === -1) return false
+                const period = task.periods[periodIndex]
+                const weekday = getWeekday(today)
+                return weekday === period.end
+            }
+            const deadline = getTaskDeadline(task)
+            const todayDate = new Date(today)
+            return deadline.toDateString() === todayDate.toDateString()
+        }
+
+        // 格式化完成时间
+        function formatCompletedTime(completedAt) {
+            if (!completedAt) return ''
+            const date = new Date(completedAt)
+            const today = new Date(getToday())
+            const isToday = date.toDateString() === today.toDateString()
+
+            const hours = String(date.getHours()).padStart(2, '0')
+            const minutes = String(date.getMinutes()).padStart(2, '0')
+            const timeStr = `${hours}:${minutes}`
+
+            if (isToday) {
+                return `完成于 ${timeStr}`
+            } else {
+                const month = String(date.getMonth() + 1).padStart(2, '0')
+                const day = String(date.getDate()).padStart(2, '0')
+                return `完成于 ${month}-${day} ${timeStr}`
+            }
+        }
+
+        // 获取任务的截止日期（用于排序）
+        function getTaskDeadline(task) {
+            const today = new Date(getToday())
+
+            if (task.repeatType === 'once') {
+                return new Date(task.deadline)
+            }
+
+            if (task.repeatType === 'daily') {
+                // 今天结束
+                return today
+            }
+
+            if (task.repeatType === 'weekly') {
+                // 本周 weekEnd 结束
+                const weekEnd = task.weekEnd || 7
+                const currentDay = today.getDay() === 0 ? 7 : today.getDay()
+                const daysUntilEnd = (weekEnd - currentDay + 7) % 7
+                const deadline = new Date(today)
+                deadline.setDate(deadline.getDate() + daysUntilEnd)
+                return deadline
+            }
+
+            if (task.repeatType === 'monthly') {
+                // 本周期结束（下个月的 monthDay - 1，或当月最后一天）
+                const monthDay = task.monthDay || 1
+                const date = new Date(today)
+                const lastDayOfMonth = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate()
+                const actualDay = Math.min(monthDay, lastDayOfMonth)
+
+                if (date.getDate() >= actualDay) {
+                    // 当前在这个月周期内，截止日期是下个月的 actualDay - 1
+                    const nextMonth = new Date(date.getFullYear(), date.getMonth() + 1, 1)
+                    const lastDayOfNextMonth = new Date(nextMonth.getFullYear(), nextMonth.getMonth() + 1, 0).getDate()
+                    const nextActualDay = Math.min(monthDay, lastDayOfNextMonth)
+                    return new Date(nextMonth.getFullYear(), nextMonth.getMonth(), nextActualDay - 1)
+                } else {
+                    // 还没到这个月周期，截止日期是这个月的 actualDay - 1
+                    return new Date(date.getFullYear(), date.getMonth(), actualDay - 1)
+                }
+            }
+
+            if (task.repeatType === 'biweekly') {
+                // 本两周周期结束
+                const startDate = new Date(task.startDate)
+                const daysDiff = Math.floor((today - startDate) / (1000 * 60 * 60 * 24))
+                const currentPeriod = Math.floor(daysDiff / 14)
+                const deadline = new Date(startDate)
+                deadline.setDate(deadline.getDate() + (currentPeriod + 1) * 14 - 1)
+                return deadline
+            }
+
+            if (task.repeatType === 'weekly-multi') {
+                const periodIndex = getCurrentPeriodIndex(task, today.toISOString().split('T')[0])
+                if (periodIndex === -1) return today
+                const period = task.periods[periodIndex]
+                const currentDay = today.getDay() === 0 ? 7 : today.getDay()
+                const daysUntilEnd = period.end - currentDay
+                const deadline = new Date(today)
+                deadline.setDate(deadline.getDate() + daysUntilEnd)
+                return deadline
+            }
+
+            return today
+        }
+
+        // 判断日期是否在同一周期内
+        function isInSamePeriod(completedAt, today, repeatType, task) {
+            if (!completedAt) return false
+
+            const completed = new Date(completedAt)
+            const now = new Date(today)
+
+            if (repeatType === 'daily') {
+                // 同一天
+                return completed.toDateString() === now.toDateString()
+            } else if (repeatType === 'weekly') {
+                // 同一周周期（从 weekStart 开始）
+                const weekStart = task.weekStart || 1
+                const getPeriodStart = (d) => {
+                    const date = new Date(d)
+                    const weekday = date.getDay() === 0 ? 7 : date.getDay()
+                    const diff = weekday >= weekStart ? weekday - weekStart : 7 - weekStart + weekday
+                    date.setDate(date.getDate() - diff)
+                    return date.toDateString()
+                }
+                return getPeriodStart(completed) === getPeriodStart(now)
+            } else if (repeatType === 'monthly') {
+                // 同一月周期（从 monthDay 开始）
+                const monthDay = task.monthDay || 1
+
+                // 获取某年某月的实际周期开始日期（处理月末情况）
+                const getActualPeriodDay = (year, month) => {
+                    const lastDay = new Date(year, month + 1, 0).getDate()
+                    return Math.min(monthDay, lastDay)
+                }
+
+                // 获取某个日期所在周期的开始日期
+                const getPeriodStart = (d) => {
+                    const date = new Date(d)
+                    const day = date.getDate()
+                    const year = date.getFullYear()
+                    const month = date.getMonth()
+                    const actualDay = getActualPeriodDay(year, month)
+
+                    if (day >= actualDay) {
+                        return new Date(year, month, actualDay)
+                    } else {
+                        const prevMonth = month - 1
+                        const prevYear = prevMonth < 0 ? year - 1 : year
+                        const prevMonthNormalized = prevMonth < 0 ? 11 : prevMonth
+                        const prevActualDay = getActualPeriodDay(prevYear, prevMonthNormalized)
+                        return new Date(prevYear, prevMonthNormalized, prevActualDay)
+                    }
+                }
+
+                return getPeriodStart(completed).toDateString() === getPeriodStart(now).toDateString()
+            } else if (repeatType === 'biweekly') {
+                // 同一两周周期（从 startDate 开始）
+                const startDate = new Date(task.startDate)
+                const daysDiff = (d) => Math.floor((new Date(d) - startDate) / (1000 * 60 * 60 * 24))
+                const completedPeriod = Math.floor(daysDiff(completed) / 14)
+                const nowPeriod = Math.floor(daysDiff(now) / 14)
+                return completedPeriod === nowPeriod
+            } else if (repeatType === 'weekly-multi') {
+                // 同一周期段内
+                const completedIndex = getCurrentPeriodIndex(task, completedAt)
+                const nowIndex = getCurrentPeriodIndex(task, today)
+                // 如果两个日期都在同一周期段内，则保持完成状态
+                return completedIndex !== -1 && completedIndex === nowIndex
+            }
+            return false
+        }
+
+        // 重置过期的完成状态 / 删除过期的一次性任务
+        function resetExpiredTasks(data) {
+            const today = getToday()
+            let changed = false
+
+            // 数据迁移：如果没有 groups 字段，从现有任务中提取
+            if (!data.groups) {
+                const groups = new Set()
+                data.tasks.forEach(task => {
+                    if (task.group) groups.add(task.group)
+                })
+                data.groups = Array.from(groups)
+                changed = true
+            }
+
+            // 删除过期的一次性任务
+            const beforeCount = data.tasks.length
+            data.tasks = data.tasks.filter(task => {
+                if (task.repeatType === 'once' && task.deadline) {
+                    return getRemainingDays(task.deadline) >= 0
+                }
+                return true
+            })
+            if (data.tasks.length !== beforeCount) changed = true
+
+            // 重置周期任务的完成状态
+            data.tasks.forEach(task => {
+                // 重置今日部分完成状态（跨天时重置）
+                if (task.todayPartialDone && task.todayPartialDoneDate !== today) {
+                    task.todayPartialDone = false
+                    task.todayPartialDoneDate = null
+                    changed = true
+                }
+                // 重置周期完成状态
+                if (task.repeatType !== 'once' && task.completed && !isInSamePeriod(task.completedAt, today, task.repeatType, task)) {
+                    task.completed = false
+                    task.completedAt = null
+                    changed = true
+                }
+                // 重置 weekly-multi 周期段切换
+                if (task.repeatType === 'weekly-multi' && task.periods) {
+                    const currentIndex = getCurrentPeriodIndex(task, today)
+                    if (currentIndex !== -1 && task.currentPeriodIndex !== currentIndex) {
+                        // 周期段已切换，重置完成状态
+                        task.completed = false
+                        task.completedAt = null
+                        task.currentPeriodIndex = currentIndex
+                        changed = true
+                    }
+                }
+            })
+
+            data.lastChecked = today
+            if (changed) saveData(data)
+            return data
+        }
+
+        // 判断任务今天是否应该显示
+        function shouldShowToday(task, today) {
+            const weekday = getWeekday(today)
+
+            // 每周任务：检查今天是否在 weekStart 到 weekEnd 范围内
+            if (task.repeatType === 'weekly') {
+                const weekStart = task.weekStart || 1
+                const weekEnd = task.weekEnd || 7
+
+                if (weekStart <= weekEnd) {
+                    // 不跨周：比如周一(1)到周三(3)
+                    if (weekday < weekStart || weekday > weekEnd) return false
+                } else {
+                    // 跨周：比如周五(5)到周二(2)，即周五、周六、周日、周一、周二
+                    if (weekday < weekStart && weekday > weekEnd) return false
+                }
+            }
+
+            // 每月任务：检查今天是否在 monthDay 到下个月 monthDay-1 之间
+            if (task.repeatType === 'monthly') {
+                const monthDay = task.monthDay || 1
+                const date = new Date(today)
+                const lastDayOfMonth = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate()
+                const actualDay = Math.min(monthDay, lastDayOfMonth)
+                const todayDate = getMonthDay(today)
+
+                if (todayDate < actualDay) return false
+            }
+
+            // 每周多周期任务：检查今天是否属于某个周期段
+            if (task.repeatType === 'weekly-multi') {
+                const periodIndex = getCurrentPeriodIndex(task, today)
+                return periodIndex !== -1
+            }
+
+            return true
+        }
+
+        const TaskModal = {
+            props: ['task', 'groups'],
+            emits: ['save', 'close'],
+            setup(props, { emit }) {
+                const form = ref(props.task ? {
+                    ...props.task,
+                    allowPartialDone: props.task.allowPartialDone ?? false,
+                    periods: props.task.periods || []
+                } : {
+                    name: '',
+                    repeatType: 'daily',
+                    weekStart: 1,
+                    weekEnd: 7,
+                    monthDay: 1,
+                    days: 3,
+                    startDate: new Date().toISOString().split('T')[0],
+                    group: '',
+                    allowPartialDone: false,
+                    periods: [{ start: 1, end: 3 }]
+                })
+
+                const weekdayOptions = [
+                    { value: 1, label: '周一' },
+                    { value: 2, label: '周二' },
+                    { value: 3, label: '周三' },
+                    { value: 4, label: '周四' },
+                    { value: 5, label: '周五' },
+                    { value: 6, label: '周六' },
+                    { value: 7, label: '周日' }
+                ]
+
+                function handleSubmit() {
+                    if (!form.value.name.trim()) {
+                        alert('请输入任务名称')
+                        return
+                    }
+                    emit('save', { ...form.value })
+                }
+
+                // 周期段管理方法
+                function addPeriod() {
+                    if (form.value.periods.length < 7) {
+                        form.value.periods.push({ start: 1, end: 7 })
+                    }
+                }
+
+                function removePeriod(index) {
+                    if (form.value.periods.length > 1) {
+                        form.value.periods.splice(index, 1)
+                    }
+                }
+
+                return { form, weekdayOptions, handleSubmit, addPeriod, removePeriod }
+            },
+            template: `
+        <div class="modal-content bg-white rounded-xl shadow-xl w-full max-w-md p-6" @click.stop>
+            <h2 class="text-xl font-bold text-gray-800 mb-4">
+                {{ task ? '编辑任务' : '新建任务' }}
+            </h2>
+
+            <div class="space-y-4">
+                <!-- 任务名称 -->
+                <div>
+                    <label class="block text-sm font-medium text-gray-700 mb-1">任务名称</label>
+                    <input
+                        v-model="form.name"
+                        type="text"
+                        class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                        placeholder="输入任务名称">
+                </div>
+
+                <!-- 分组 -->
+                <div>
+                    <label class="block text-sm font-medium text-gray-700 mb-1">分组（可选）</label>
+                    <select
+                        v-model="form.group"
+                        class="styled-select w-full px-3 py-2 border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:border-blue-500 bg-white">
+                        <option value="">不分组</option>
+                        <option v-for="g in groups" :key="g" :value="g">{{ g }}</option>
+                    </select>
+                </div>
+
+                <!-- 重复类型 -->
+                <div>
+                    <label class="block text-sm font-medium text-gray-700 mb-1">任务类型</label>
+                    <select
+                        v-model="form.repeatType"
+                        class="styled-select w-full px-3 py-2 border border-gray-300 rounded-xl focus:ring-2 focus:ring-blue-500 bg-white">
+                        <option value="daily">每天（每天重置）</option>
+                        <option value="weekly">每周（选择周期范围）</option>
+                        <option value="weekly-multi">每周（多周期段）</option>
+                        <option value="biweekly">每两周（选择开始日期）</option>
+                        <option value="monthly">每月（选择几号开始）</option>
+                        <option value="once">一次性（截止后自动删除）</option>
+                    </select>
+                </div>
+
+                <!-- 每两周任务：选择开始日期 -->
+                <div v-if="form.repeatType === 'biweekly'" class="flex items-center gap-2">
+                    <span>开始日期</span>
+                    <input
+                        type="date"
+                        v-model="form.startDate"
+                        class="flex-1 px-3 py-2 border border-gray-300 rounded-lg">
+                </div>
+
+                <!-- 每周多周期任务：配置多个周期段 -->
+                <div v-if="form.repeatType === 'weekly-multi'">
+                    <label class="block text-sm font-medium text-gray-700 mb-2">周期段配置</label>
+                    <div class="space-y-2">
+                        <div v-for="(period, index) in form.periods" :key="index" class="flex items-center gap-2">
+                            <select
+                                v-model="period.start"
+                                class="styled-select flex-1 px-3 py-2 border border-gray-300 rounded-xl bg-white">
+                                <option v-for="d in weekdayOptions" :key="d.value" :value="d.value">{{ d.label }}</option>
+                            </select>
+                            <span class="text-gray-500">到</span>
+                            <select
+                                v-model="period.end"
+                                class="styled-select flex-1 px-3 py-2 border border-gray-300 rounded-xl bg-white">
+                                <option v-for="d in weekdayOptions" :key="d.value" :value="d.value">{{ d.label }}</option>
+                            </select>
+                            <button
+                                type="button"
+                                @click="removePeriod(index)"
+                                :disabled="form.periods.length <= 1"
+                                class="px-2 py-1 text-red-500 hover:text-red-700 disabled:text-gray-300">
+                                删除
+                            </button>
+                        </div>
+                    </div>
+                    <button
+                        type="button"
+                        @click="addPeriod"
+                        :disabled="form.periods.length >= 7"
+                        class="mt-2 text-sm text-blue-500 hover:text-blue-700 disabled:text-gray-300">
+                        + 添加周期段
+                    </button>
+                </div>
+
+                <!-- 一次性任务：选择天数 -->
+                <div v-if="form.repeatType === 'once'" class="flex items-center gap-2">
+                    <span>距离截止</span>
+                    <input
+                        type="number"
+                        v-model.number="form.days"
+                        min="1"
+                        max="365"
+                        class="w-20 px-3 py-2 border border-gray-300 rounded-lg text-center">
+                    <span>天</span>
+                </div>
+
+                <!-- 每周任务：选择从周几到周几 -->
+                <div v-if="form.repeatType === 'weekly'" class="flex items-center gap-2">
+                    <select
+                        v-model="form.weekStart"
+                        class="styled-select flex-1 px-3 py-2 border border-gray-300 rounded-xl bg-white">
+                        <option v-for="d in weekdayOptions" :key="d.value" :value="d.value">{{ d.label }}</option>
+                    </select>
+                    <span class="text-gray-500">到</span>
+                    <select
+                        v-model="form.weekEnd"
+                        class="styled-select flex-1 px-3 py-2 border border-gray-300 rounded-xl bg-white">
+                        <option v-for="d in weekdayOptions" :key="d.value" :value="d.value">{{ d.label }}</option>
+                    </select>
+                </div>
+
+                <!-- 每月任务：选择几号 -->
+                <div v-if="form.repeatType === 'monthly'" class="flex items-center gap-2">
+                    <span>每月</span>
+                    <input
+                        type="number"
+                        v-model.number="form.monthDay"
+                        @input="form.monthDay = Math.min(31, Math.max(1, form.monthDay || 1))"
+                        class="w-16 px-3 py-2 border border-gray-300 rounded-lg text-center">
+                    <span>号开始</span>
+                </div>
+
+                <!-- 允许部分完成 -->
+                <div class="flex items-center gap-2">
+                    <input
+                        type="checkbox"
+                        v-model="form.allowPartialDone"
+                        id="allowPartialDone"
+                        class="w-4 h-4 text-blue-500 rounded">
+                    <label for="allowPartialDone" class="text-sm text-gray-700">
+                        允许部分完成（可标记"今日已完成部分"）
+                    </label>
+                </div>
+            </div>
+
+            <!-- 按钮 -->
+            <div class="flex gap-2 mt-6">
+                <button
+                    type="button"
+                    @click="$emit('close')"
+                    class="flex-1 px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50">
+                    取消
+                </button>
+                <button
+                    type="button"
+                    @click="handleSubmit"
+                    class="flex-1 px-4 py-2 bg-blue-500 text-white rounded-lg hover:bg-blue-600">
+                    保存
+                </button>
+            </div>
+        </div>
+    `
+        }
+
+        const GroupManager = {
+            props: ['groups', 'tasks'],
+            emits: ['close', 'rename', 'delete', 'add'],
+            setup(props, { emit }) {
+                const editingIndex = ref(-1)
+                const editingName = ref('')
+                const newGroupName = ref('')
+
+                function startRename(index) {
+                    editingIndex.value = index
+                    editingName.value = props.groups[index]
+                }
+
+                function confirmRename(index) {
+                    const newName = editingName.value.trim()
+                    const oldName = props.groups[index]
+                    if (!newName) {
+                        alert('分组名称不能为空')
+                        return
+                    }
+                    if (newName !== oldName && props.groups.includes(newName)) {
+                        alert('该分组名已存在')
+                        return
+                    }
+                    if (newName !== oldName) {
+                        emit('rename', oldName, newName)
+                    }
+                    editingIndex.value = -1
+                }
+
+                function cancelRename() {
+                    editingIndex.value = -1
+                }
+
+                function getTaskCount(groupName) {
+                    return props.tasks.filter(t => t.group === groupName).length
+                }
+
+                function addNewGroup() {
+                    const name = newGroupName.value.trim()
+                    if (!name) return
+                    if (props.groups.includes(name)) {
+                        alert('该分组已存在')
+                        return
+                    }
+                    emit('add', name)
+                    newGroupName.value = ''
+                }
+
+                return { editingIndex, editingName, newGroupName, startRename, confirmRename, cancelRename, getTaskCount, addNewGroup }
+            },
+            template: `
+        <div class="modal-content bg-white rounded-xl shadow-xl w-full max-w-md p-6" @click.stop>
+            <h2 class="text-xl font-bold text-gray-800 mb-4">管理分组</h2>
+            <div class="space-y-2 max-h-80 overflow-y-auto">
+                <div v-if="groups.length === 0" class="text-center py-8 text-gray-400">
+                    暂无分组
+                </div>
+                <div v-for="(g, index) in groups" :key="g"
+                     class="flex items-center gap-2 p-2 rounded-lg hover:bg-gray-50">
+                    <template v-if="editingIndex === index">
+                        <input v-model="editingName" type="text"
+                               class="flex-1 px-2 py-1 border border-blue-400 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                               @keyup.enter="confirmRename(index)"
+                               @keyup.escape="cancelRename">
+                        <button @click="confirmRename(index)"
+                                class="px-2 py-1 text-sm text-green-600 hover:text-green-800">确认</button>
+                        <button @click="cancelRename"
+                                class="px-2 py-1 text-sm text-gray-400 hover:text-gray-600">取消</button>
+                    </template>
+                    <template v-else>
+                        <span class="flex-1 text-gray-800">📁 {{ g }}</span>
+                        <span class="text-xs text-gray-400">{{ getTaskCount(g) }} 个任务</span>
+                        <button @click="startRename(index)"
+                                class="px-2 py-1 text-sm text-blue-500 hover:text-blue-700">重命名</button>
+                        <button @click="$emit('delete', g)"
+                                class="px-2 py-1 text-sm text-red-400 hover:text-red-600">删除</button>
+                    </template>
+                </div>
+            </div>
+            <div class="mt-3 flex gap-2">
+                <input v-model="newGroupName" type="text" placeholder="新建分组名称"
+                       class="flex-1 px-2 py-1 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+                       @keyup.enter="addNewGroup">
+                <button @click="addNewGroup"
+                        class="px-3 py-1 bg-blue-500 text-white rounded hover:bg-blue-600 text-sm">新建</button>
+            </div>
+            <div class="mt-4 flex justify-end">
+                <button @click="$emit('close')"
+                        class="px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-50">
+                    关闭
+                </button>
+            </div>
+        </div>
+            `
+        }
+
+        createApp({
+            components: { TaskModal, GroupManager },
+            setup() {
+                const data = ref(loadData())
+                const showCompleted = ref(false)
+                const showModal = ref(false)
+                const showMenu = ref(false)
+                const editingTask = ref(null)
+                const showOnlyToday = ref(true)
+                const collapsedGroups = ref(new Set()) // 折叠的分组名
+                const expandedPeriods = ref(new Set()) // 展开的任务ID
+                const showGroupManager = ref(false)
+
+                // 撤销 toast
+                const undoToast = ref(null)
+                let undoTimer = null
+
+                function showUndoToast(task, previousState) {
+                    if (undoTimer) clearTimeout(undoTimer)
+                    undoToast.value = { task, previousState }
+                    undoTimer = setTimeout(() => {
+                        undoToast.value = null
+                    }, 5000)
+                }
+
+                function undoComplete() {
+                    if (!undoToast.value) return
+                    const { task, previousState } = undoToast.value
+                    task.completed = previousState.completed
+                    task.completedAt = previousState.completedAt
+                    task.todayPartialDone = previousState.todayPartialDone
+                    task.todayPartialDoneDate = previousState.todayPartialDoneDate
+                    clearTimeout(undoTimer)
+                    undoToast.value = null
+                }
+
+                // 切换分组折叠状态
+                function toggleGroupCollapse(groupName) {
+                    if (collapsedGroups.value.has(groupName)) {
+                        collapsedGroups.value.delete(groupName)
+                    } else {
+                        collapsedGroups.value.add(groupName)
+                    }
+                }
+
+                // 回到顶部
+                const showBackToTop = ref(false)
+
+                function scrollToTop() {
+                    window.scrollTo({ top: 0, behavior: 'smooth' })
+                }
+
+                // 初始化时重置过期任务
+                onMounted(() => {
+                    data.value = resetExpiredTasks(data.value)
+
+                    // 监听滚动，控制回到顶部按钮显示
+                    window.addEventListener('scroll', () => {
+                        showBackToTop.value = window.scrollY > 200
+                    })
+                })
+
+                // 保存数据
+                watch(data, (newData) => {
+                    saveData(newData)
+                }, { deep: true })
+
+
+                // 过滤后的任务列表
+                const filteredTasks = computed(() => {
+                    const today = getToday()
+                    return data.value.tasks
+                        .filter(task => {
+                            if (showOnlyToday.value) {
+                                // 今日模式：只显示今天应该做的任务
+                                if (!shouldShowToday(task, today)) return false
+                            }
+                            // 所有任务模式：显示所有任务
+                            if (!showCompleted.value) {
+                                if (task.completed) return false
+                                // 开启部分完成的任务，今日部分完成也视为已完成
+                                if (task.allowPartialDone && task.todayPartialDone) return false
+                            }
+                            return true
+                        })
+                        .sort((a, b) => {
+                            const deadlineA = getTaskDeadline(a)
+                            const deadlineB = getTaskDeadline(b)
+                            return deadlineA - deadlineB
+                        })
+                })
+
+                // 所有分组（手动维护）
+                const allGroups = computed(() => {
+                    return data.value.groups || []
+                })
+
+                // 按组分组的任务（按分组名排序，分组内未完成在前、已完成后）
+                const groupedTasks = computed(() => {
+                    const groups = {}
+                    filteredTasks.value.forEach(task => {
+                        const groupName = task.group || '未分组'
+                        if (!groups[groupName]) groups[groupName] = []
+                        groups[groupName].push(task)
+                    })
+
+                    // 按分组名排序，并在分组内分离已完成/未完成
+                    const sorted = {}
+                    Object.keys(groups).sort().forEach(name => {
+                        const tasks = groups[name]
+                        const incomplete = tasks.filter(t => !t.completed)
+                            .sort((a, b) => getTaskDeadline(a) - getTaskDeadline(b))
+                        const completed = tasks.filter(t => t.completed)
+                            .sort((a, b) => new Date(b.completedAt) - new Date(a.completedAt))
+                        sorted[name] = [...incomplete, ...completed]
+                    })
+                    return sorted
+                })
+
+                // 完成任务数量统计
+                const completedCount = computed(() => {
+                    return data.value.tasks.filter(t => {
+                        if (!isDeadlineToday(t)) return false
+                        // 本周期完成 或 今日部分完成
+                        return t.completed || (t.allowPartialDone && t.todayPartialDone)
+                    }).length
+                })
+
+                const totalCount = computed(() => {
+                    return data.value.tasks.filter(t => isDeadlineToday(t)).length
+                })
+
+                // 切换完成状态（支持三状态）
+                function toggleComplete(task) {
+                    const previousState = {
+                        completed: task.completed,
+                        completedAt: task.completedAt,
+                        todayPartialDone: task.todayPartialDone,
+                        todayPartialDoneDate: task.todayPartialDoneDate
+                    }
+
+                    if (task.allowPartialDone) {
+                        // 三状态模式：未完成 → 今日部分完成 → 本周期完成 → 未完成
+                        if (!task.todayPartialDone && !task.completed) {
+                            task.todayPartialDone = true
+                            task.todayPartialDoneDate = getToday()
+                        } else if (task.todayPartialDone && !task.completed) {
+                            task.completed = true
+                            task.completedAt = new Date().toISOString()
+                            showUndoToast(task, previousState)
+                        } else {
+                            task.completed = false
+                            task.completedAt = null
+                            task.todayPartialDone = false
+                            task.todayPartialDoneDate = null
+                        }
+                    } else {
+                        // 原有两状态模式
+                        task.completed = !task.completed
+                        task.completedAt = task.completed ? new Date().toISOString() : null
+                        if (task.completed) {
+                            showUndoToast(task, previousState)
+                        }
+                    }
+                }
+
+                // 重置任务状态（右键菜单）
+                function resetTask(task, event) {
+                    event.preventDefault()
+                    task.completed = false
+                    task.completedAt = null
+                    task.todayPartialDone = false
+                    task.todayPartialDoneDate = null
+                }
+
+                // 打开新建弹窗
+                function openNewTask() {
+                    editingTask.value = null
+                    showModal.value = true
+                }
+
+                // 打开编辑弹窗
+                function openEditTask(task) {
+                    editingTask.value = { ...task }
+                    showModal.value = true
+                }
+
+                // 保存任务
+                function saveTask(task) {
+                    // 重名检测（同分组内不允许重名）
+                    const duplicate = data.value.tasks.find(t =>
+                        t.name.trim() === task.name.trim() && t.id !== task.id && (t.group || '') === (task.group || '')
+                    )
+                    if (duplicate) {
+                        alert('同分组下已存在同名任务，请使用不同的名称')
+                        return
+                    }
+
+                    if (task.id) {
+                        // 编辑
+                        const index = data.value.tasks.findIndex(t => t.id === task.id)
+                        if (index !== -1) {
+                            // 一次性任务：重新计算截止日期
+                            if (task.repeatType === 'once') {
+                                const days = task.days || 3
+                                const deadline = new Date()
+                                deadline.setDate(deadline.getDate() + days)
+                                task.deadline = deadline.toISOString().split('T')[0]
+                            }
+                            data.value.tasks[index] = task
+                        }
+                    } else {
+                        // 新建
+                        task.id = generateId()
+                        task.completed = false
+                        task.completedAt = null
+                        task.todayPartialDone = false
+                        task.todayPartialDoneDate = null
+                        // 一次性任务：计算截止日期
+                        if (task.repeatType === 'once') {
+                            const days = task.days || 3
+                            const deadline = new Date()
+                            deadline.setDate(deadline.getDate() + days)
+                            task.deadline = deadline.toISOString().split('T')[0]
+                        }
+                        // weekly-multi 任务：初始化 currentPeriodIndex
+                        if (task.repeatType === 'weekly-multi') {
+                            task.currentPeriodIndex = getCurrentPeriodIndex(task, getToday())
+                        }
+                        data.value.tasks.push(task)
+                    }
+                    showModal.value = false
+                }
+
+                // 删除任务
+                function deleteTask(taskId) {
+                    if (confirm('确定要删除这个任务吗？')) {
+                        const index = data.value.tasks.findIndex(t => t.id === taskId)
+                        if (index !== -1) {
+                            data.value.tasks.splice(index, 1)
+                        }
+                    }
+                }
+
+                // 添加新分组
+                function addGroup(name) {
+                    if (!data.value.groups.includes(name)) {
+                        data.value.groups.push(name)
+                    }
+                }
+
+                function renameGroup(oldName, newName) {
+                    const index = data.value.groups.indexOf(oldName)
+                    if (index !== -1) {
+                        data.value.groups[index] = newName
+                    }
+                    data.value.tasks.forEach(task => {
+                        if (task.group === oldName) {
+                            task.group = newName
+                        }
+                    })
+                }
+
+                function deleteGroup(groupName) {
+                    if (!confirm(`确定删除分组"${groupName}"吗？该分组下的任务将变为未分组。`)) return
+                    data.value.groups = data.value.groups.filter(g => g !== groupName)
+                    data.value.tasks.forEach(task => {
+                        if (task.group === groupName) {
+                            task.group = ''
+                        }
+                    })
+                }
+
+                // 导出数据
+                function exportData() {
+                    const json = JSON.stringify(data.value, null, 2)
+                    const blob = new Blob([json], { type: 'application/json' })
+                    const url = URL.createObjectURL(blob)
+                    const a = document.createElement('a')
+                    a.href = url
+                    a.download = 'recurring-tasks-backup.json'
+                    a.click()
+                    URL.revokeObjectURL(url)
+                }
+
+                // 导入数据
+                function importData(event) {
+                    const file = event.target.files[0]
+                    if (!file) return
+
+                    const reader = new FileReader()
+                    reader.onload = (e) => {
+                        try {
+                            const imported = JSON.parse(e.target.result)
+                            if (imported.tasks && Array.isArray(imported.tasks)) {
+                                if (confirm(`确定导入 ${imported.tasks.length} 个任务？当前数据将被覆盖。`)) {
+                                    data.value = imported
+                                }
+                            } else {
+                                alert('无效的数据格式')
+                            }
+                        } catch (err) {
+                            alert('解析文件失败：' + err.message)
+                        }
+                    }
+                    reader.readAsText(file)
+                    event.target.value = '' // 重置以允许重复选择同一文件
+                }
+
+                // 获取周期段显示文本
+                function getPeriodText(period) {
+                    if (!period) return ''
+                    const weekdays = ['一', '二', '三', '四', '五', '六', '日']
+                    return `周${weekdays[period.start - 1]}到周${weekdays[period.end - 1]}`
+                }
+
+                // 获取当前周期段
+                function getCurrentPeriod(task) {
+                    if (!task.periods) return null
+                    const today = getToday()
+                    const index = getCurrentPeriodIndex(task, today)
+                    return index !== -1 ? { ...task.periods[index], index } : null
+                }
+
+                // 判断周期段是否已完成
+                function isPeriodCompleted(task, periodIndex) {
+                    return task.currentPeriodIndex === periodIndex && task.completed
+                }
+
+                // 判断周期段是否是当前
+                function isCurrentPeriod(task, periodIndex) {
+                    const today = getToday()
+                    return getCurrentPeriodIndex(task, today) === periodIndex
+                }
+
+                // 判断周期段是否是未来
+                function isFuturePeriod(task, periodIndex) {
+                    const today = getToday()
+                    const current = getCurrentPeriodIndex(task, today)
+                    return periodIndex > current
+                }
+
+                // 展开/折叠周期段
+                function togglePeriodExpand(taskId) {
+                    if (expandedPeriods.value.has(taskId)) {
+                        expandedPeriods.value.delete(taskId)
+                    } else {
+                        expandedPeriods.value.add(taskId)
+                    }
+                }
+
+                return {
+                    data,
+                    showCompleted,
+                    showModal,
+                    showMenu,
+                    editingTask,
+                    showOnlyToday,
+                    filteredTasks,
+                    completedCount,
+                    totalCount,
+                    toggleComplete,
+                    resetTask,
+                    openNewTask,
+                    openEditTask,
+                    saveTask,
+                    deleteTask,
+                    addGroup,
+                    getToday,
+                    getRemainingDays,
+                    getTaskDeadline,
+                    isDeadlineToday,
+                    allGroups,
+                    groupedTasks,
+                    collapsedGroups,
+                    toggleGroupCollapse,
+                    exportData,
+                    importData,
+                    showBackToTop,
+                    scrollToTop,
+                    getPeriodText,
+                    getCurrentPeriod,
+                    isPeriodCompleted,
+                    isCurrentPeriod,
+                    isFuturePeriod,
+                    expandedPeriods,
+                    togglePeriodExpand,
+                    formatCompletedTime,
+                    undoToast,
+                    undoComplete,
+                    showGroupManager,
+                    renameGroup,
+                    deleteGroup,
+                }
+            },
+            template: `
+<div class="max-w-sm mx-auto p-4">
+    <!-- 标题行 -->
+    <div class="flex items-center justify-between mb-2">
+        <h1 class="text-2xl font-bold text-gray-800">📋 周期任务</h1>
+        <div class="flex items-center gap-1">
+            <button @click="showGroupManager = true"
+                    class="text-gray-400 hover:text-gray-600 px-2 py-1 text-sm">分组</button>
+            <button @click="exportData()"
+                    class="text-gray-400 hover:text-gray-600 px-2 py-1 text-sm">导出</button>
+            <label class="text-gray-400 hover:text-gray-600 px-2 py-1 text-sm cursor-pointer">
+                导入
+                <input type="file" accept=".json" @change="importData($event)" class="hidden">
+            </label>
+        </div>
+    </div>
+
+    <!-- 吸顶操作区 -->
+    <div class="sticky top-0 z-10 bg-white/60 backdrop-blur-md -mx-4 px-4 pt-2 pb-2 border-b border-gray-200/50">
+        <!-- 操作行 -->
+        <div class="flex items-center justify-between mb-2">
+            <div class="flex gap-2">
+                <button
+                    @click="showOnlyToday = !showOnlyToday"
+                    :class="showOnlyToday ? 'bg-blue-500 text-white' : 'bg-gray-200 text-gray-700'"
+                    class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors">
+                    只看今天
+                </button>
+                <button
+                    @click="showCompleted = !showCompleted"
+                    :class="showCompleted ? 'bg-blue-500 text-white' : 'bg-gray-200 text-gray-700'"
+                    class="px-3 py-1.5 rounded-lg text-sm font-medium transition-colors">
+                    显示已完成
+                </button>
+            </div>
+            <button
+                @click="openNewTask"
+                class="bg-green-500 hover:bg-green-600 text-white px-3 py-1.5 rounded-lg text-sm font-medium transition-colors">
+                + 新建
+            </button>
+        </div>
+
+        <!-- 进度条（仅今日模式显示） -->
+        <div class="mb-1" v-if="showOnlyToday && totalCount > 0">
+            <div class="flex justify-between text-sm text-gray-600 mb-1">
+                <span>今日进度</span>
+                <span>{{ completedCount }} / {{ totalCount }}</span>
+            </div>
+            <div class="h-2 bg-gray-200 rounded-full overflow-hidden">
+                <div
+                    class="h-full rounded-full progress-fill"
+                    :class="{ 'complete': completedCount === totalCount }"
+                    :style="{ width: (completedCount / totalCount * 100) + '%' }">
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 任务列表（分组显示） -->
+    <div class="space-y-6">
+        <!-- 有分组的任务 -->
+        <div v-for="(tasks, groupName) in groupedTasks" :key="groupName">
+            <div
+                @click="toggleGroupCollapse(groupName)"
+                class="text-sm font-medium text-gray-500 mb-2 flex items-center gap-1 cursor-pointer select-none hover:text-gray-700">
+                <span class="transition-transform" :class="{ '-rotate-90': collapsedGroups.has(groupName) }">▼</span>
+                <span v-if="groupName !== '未分组'">📁 </span>{{ groupName }}
+            </div>
+            <div class="space-y-2 group-content" :class="{ 'collapsed': collapsedGroups.has(groupName) }" :style="!collapsedGroups.has(groupName) ? 'max-height: 2000px; opacity: 1' : ''">
+                <div
+                    v-for="task in tasks"
+                    :key="task.id"
+                    class="task-card bg-white/60 backdrop-blur-md rounded-xl shadow-sm p-4 flex items-center gap-3"
+                    :class="{
+                        'bg-green-50/30 border-l-4 border-green-300 opacity-80': task.completed,
+                        'border-l-4 border-orange-300': !task.completed && task.allowPartialDone && task.todayPartialDone,
+                        'ring-2 ring-orange-400': isDeadlineToday(task) && !task.completed
+                    }">
+                    <button
+                        @click="toggleComplete(task)"
+                        @contextmenu.prevent="resetTask(task, $event)"
+                        class="w-7 h-7 rounded-full border-2 flex items-center justify-center transition-colors flex-shrink-0"
+                        :class="{
+                            'bg-green-500 border-green-500 text-white': task.completed,
+                            'bg-orange-100 border-orange-400': task.allowPartialDone && task.todayPartialDone && !task.completed,
+                            'border-gray-300 hover:border-green-500': !task.completed && !(task.allowPartialDone && task.todayPartialDone)
+                        }">
+                        <span v-if="task.completed" class="text-sm">✓</span>
+                        <span v-else-if="task.allowPartialDone && task.todayPartialDone" class="text-sm text-orange-500">◐</span>
+                    </button>
+                    <div class="flex-1 min-w-0 cursor-pointer" @click="task.repeatType === 'weekly-multi' && togglePeriodExpand(task.id)">
+                        <div class="font-medium text-gray-800" :class="{ 'line-through': task.completed }">
+                            {{ task.name }}
+                        </div>
+                        <div class="text-xs text-gray-500 mt-0.5">
+                            <!-- 已完成时显示完成时间 -->
+                            <template v-if="task.completed">
+                                <span class="text-green-600">{{ formatCompletedTime(task.completedAt) }}</span>
+                            </template>
+                            <template v-else>
+                                <template v-if="task.allowPartialDone && !task.completed">
+                                    <span :class="task.todayPartialDone ? 'text-orange-500' : 'text-gray-400'">{{ task.todayPartialDone ? '今日部分已完成' : '今日可部分完成' }}</span>
+                                    <span class="mx-1">·</span>
+                                </template>
+                                <span v-if="task.repeatType === 'daily'">每天</span>
+                                <span v-else-if="task.repeatType === 'weekly'">
+                                    每周（周{{ ['一','二','三','四','五','六','日'][(task.weekStart || 1) - 1] }} 到 周{{ ['一','二','三','四','五','六','日'][(task.weekEnd || 7) - 1] }}）
+                                </span>
+                                <span v-else-if="task.repeatType === 'monthly'">
+                                    每月（{{ task.monthDay || 1 }}号开始）
+                                </span>
+                                <span v-else-if="task.repeatType === 'biweekly'">
+                                    每两周（本周期还剩 {{ getRemainingDays(getTaskDeadline(task)) + 1 }} 天）
+                                </span>
+                                <span v-else-if="task.repeatType === 'once'">
+                                    <template v-if="getRemainingDays(task.deadline) === 0">今天截止</template>
+                                    <template v-else>还剩 {{ getRemainingDays(task.deadline) }} 天</template>
+                                </span>
+                                <span v-else-if="task.repeatType === 'weekly-multi'">
+                                    每周多周期 · {{ getPeriodText(getCurrentPeriod(task)) }}（当前）
+                                    <span class="ml-1 text-blue-400">{{ expandedPeriods.has(task.id) ? '▲' : '▼' }}</span>
+                                </span>
+                            </template>
+                        </div>
+                        <!-- 周期段展开列表 -->
+                        <div v-if="task.repeatType === 'weekly-multi' && expandedPeriods.has(task.id)" class="mt-2 pl-2 border-l-2 border-gray-200 space-y-1">
+                            <div
+                                v-for="(period, pIndex) in task.periods"
+                                :key="pIndex"
+                                class="flex items-center gap-2 text-xs py-1"
+                                :class="{
+                                    'text-gray-400': isFuturePeriod(task, pIndex),
+                                    'text-gray-600': !isFuturePeriod(task, pIndex) && !isCurrentPeriod(task, pIndex),
+                                    'text-gray-800 font-medium': isCurrentPeriod(task, pIndex)
+                                }">
+                                <span v-if="isPeriodCompleted(task, pIndex)" class="text-green-500">✓</span>
+                                <span v-else-if="isCurrentPeriod(task, pIndex)" class="w-3"></span>
+                                <span v-else class="w-3"></span>
+                                <span>{{ getPeriodText(period) }}</span>
+                                <span v-if="isCurrentPeriod(task, pIndex)" class="text-blue-500">(当前)</span>
+                            </div>
+                        </div>
+                    </div>
+                    <button @click="openEditTask(task)" class="text-gray-400 hover:text-gray-600 p-1">✏️</button>
+                    <button @click="deleteTask(task.id)" class="text-gray-400 hover:text-red-500 p-1">🗑️</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- 空状态 -->
+        <div v-if="filteredTasks.length === 0" class="text-center py-12 text-gray-400">
+            <div class="text-4xl mb-2">📭</div>
+            <div>暂无任务</div>
+        </div>
+    </div>
+
+    <!-- 弹窗 -->
+    <div v-if="showModal" class="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50" @mousedown.self="showModal = false">
+        <TaskModal
+            :task="editingTask"
+            :groups="allGroups"
+            @save="saveTask"
+            @close="showModal = false"
+        />
+    </div>
+
+    <!-- 分组管理弹窗 -->
+    <div v-if="showGroupManager" class="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50" @mousedown.self="showGroupManager = false">
+        <GroupManager
+            :groups="allGroups"
+            :tasks="data.tasks"
+            @close="showGroupManager = false"
+            @rename="renameGroup"
+            @delete="deleteGroup"
+            @add="addGroup"
+        />
+    </div>
+
+    <!-- 撤销 toast -->
+    <div v-if="undoToast"
+         class="toast-enter fixed bottom-4 left-1/2 -translate-x-1/2 bg-gray-800 text-white px-4 py-3 rounded-xl shadow-lg flex items-center gap-3 z-50 max-w-sm">
+        <span class="truncate">✓ {{ undoToast.task.name }} 已完成</span>
+        <button @click="undoComplete"
+                class="text-blue-300 hover:text-blue-100 font-medium flex-shrink-0">撤销</button>
+    </div>
+
+    <!-- 回到顶部按钮 -->
+    <button
+        v-if="showBackToTop"
+        @click="scrollToTop"
+        class="fixed right-4 top-1/2 -translate-y-1/2 w-10 h-10 bg-white rounded-full shadow-lg border border-gray-200 flex items-center justify-center text-gray-600 hover:text-gray-800 hover:shadow-xl transition-all z-40">
+        ↑
+    </button>
+</div>
+            `
+        }).mount('#app')
+    </script>
+</body>
+
+</html>
